@@ -14,18 +14,24 @@
 
 //! Logging APIs
 use crate::extensions::AuditLogEntry;
-use crate::logging::api::objects::{AuditLogV3, EventLogV2, RequestLogV2};
+use crate::logging::api::objects::{
+    AuditLogV3, EventLogV2, MetricLogV1, RequestLogV2, ServiceLogV1, TraceLogV1,
+};
+use crate::logging::format::LogFormat;
 use crate::shutdown_hooks::ShutdownHooks;
+use bytes::Bytes;
 use conjure_error::Error;
 use conjure_serde::json;
 use futures::executor::block_on;
 use futures::SinkExt;
+use futures_sink::Sink;
 use lazycell::AtomicLazyCell;
 pub(crate) use logger::Appender;
 use once_cell::sync::OnceCell;
 use refreshable::Refreshable;
 use std::io;
 use std::io::Write as _;
+use std::pin::Pin;
 use std::sync::Arc;
 use tokio::sync::Mutex;
 use witchcraft_metrics::MetricRegistry;
@@ -33,6 +39,74 @@ use witchcraft_server_config::install::InstallConfig;
 use witchcraft_server_config::runtime::LoggingConfig;
 
 pub use witchcraft_logging_api as api;
+
+/// A boxed byte sink that receives serialized SLS JSON log lines (each ending in `\n`).
+pub type LogSink = Pin<Box<dyn Sink<Bytes, Error = io::Error> + Send>>;
+
+/// The SLS log stream associated with a log appender.
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum LogType {
+    /// `service.1` logs.
+    Service,
+    /// `request.2` logs.
+    Request,
+    /// `metric.1` logs.
+    Metric,
+    /// `trace.1` logs.
+    Trace,
+    /// `audit.3` logs.
+    Audit,
+    /// `event.2` logs.
+    Event,
+}
+
+impl LogType {
+    /// Returns the SLS log type string (for example `"service.1"` or `"audit.3"`).
+    #[inline]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Service => ServiceLogV1::TYPE,
+            Self::Request => RequestLogV2::TYPE,
+            Self::Metric => MetricLogV1::TYPE,
+            Self::Trace => TraceLogV1::TYPE,
+            Self::Audit => AuditLogV3::TYPE,
+            Self::Event => EventLogV2::TYPE,
+        }
+    }
+}
+
+/// How Witchcraft should construct the underlying [`LogSink`] for an SLS log stream.
+pub enum LogAppender {
+    /// Use Witchcraft's default sink (`stdout` when `use-console-log` is enabled, or rolling files
+    /// otherwise).
+    Default,
+    /// Replace Witchcraft's default sink with the provided sink. The default sink is not created.
+    Custom(LogSink),
+    /// Wrap Witchcraft's default sink (for example to tee records to another destination while
+    /// preserving stdout or rolling-file output).
+    Wrap(Box<dyn FnOnce(LogSink) -> LogSink + Send>),
+}
+
+/// A factory for customizing the underlying [`LogSink`] used by each SLS log stream.
+///
+/// Sinks returned by this factory are driven by Witchcraft's background logging worker tasks (one
+/// per log stream), behind the server's bounded async queue, metrics reporting, and JSON
+/// serialization. Slow or blocking sinks can apply backpressure to log producers, including
+/// `audit.3`.
+pub trait LogAppenderFactory: 'static + Sync + Send {
+    /// Returns how to construct the underlying [`LogSink`] for `log_type`.
+    fn appender(&self, log_type: LogType) -> LogAppender;
+}
+
+impl<F> LogAppenderFactory for F
+where
+    F: Fn(LogType) -> LogAppender + 'static + Sync + Send,
+{
+    fn appender(&self, log_type: LogType) -> LogAppender {
+        self(log_type)
+    }
+}
 
 mod cleanup;
 mod format;
@@ -64,16 +138,17 @@ pub(crate) async fn init(
     metrics: &Arc<MetricRegistry>,
     install: &InstallConfig,
     runtime: &Refreshable<LoggingConfig, Error>,
+    factory: Option<&dyn LogAppenderFactory>,
     hooks: &mut ShutdownHooks,
 ) -> Result<Loggers, Error> {
-    metric::init(metrics, install, hooks).await?;
-    service::init(metrics, install, runtime, hooks).await?;
-    trace::init(metrics, install, runtime, hooks).await?;
-    let request_logger = logger::appender(install, metrics, hooks).await?;
+    metric::init(metrics, install, factory, hooks).await?;
+    service::init(metrics, install, runtime, factory, hooks).await?;
+    trace::init(metrics, install, runtime, factory, hooks).await?;
+    let request_logger = logger::appender(install, metrics, factory, hooks).await?;
     let request_logger = Arc::new(request_logger);
-    let audit_logger = logger::appender(install, metrics, hooks).await?;
+    let audit_logger = logger::appender(install, metrics, factory, hooks).await?;
     let audit_logger = Arc::new(Mutex::new(audit_logger));
-    let event_logger = logger::appender(install, metrics, hooks).await?;
+    let event_logger = logger::appender(install, metrics, factory, hooks).await?;
 
     REQUEST_LOGGER
         .set(request_logger.clone())
