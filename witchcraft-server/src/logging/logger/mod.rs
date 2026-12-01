@@ -17,6 +17,7 @@ use crate::logging::logger::metrics::MetricsAppender;
 use crate::logging::logger::r#async::AsyncAppender;
 use crate::logging::logger::rolling_file::RollingFileAppender;
 use crate::logging::logger::stdout::StdoutAppender;
+use crate::logging::LogObserver;
 use crate::shutdown_hooks::ShutdownHooks;
 use bytes::Bytes;
 use conjure_error::Error;
@@ -24,6 +25,7 @@ use futures_sink::Sink;
 use serde::Serialize;
 use std::io;
 use std::pin::Pin;
+use std::sync::Arc;
 use witchcraft_metrics::MetricRegistry;
 use witchcraft_server_config::install::InstallConfig;
 
@@ -39,6 +41,7 @@ pub type Appender<T> = AsyncAppender<T>;
 pub async fn appender<T>(
     config: &InstallConfig,
     metrics: &MetricRegistry,
+    observer: Option<Arc<dyn LogObserver>>,
     hooks: &mut ShutdownHooks,
 ) -> Result<Appender<T>, Error>
 where
@@ -55,9 +58,62 @@ where
         Box::pin(appender)
     };
 
-    let appender = JsonAppender::new(appender);
+    let appender = JsonAppender::new(appender, T::TYPE, observer);
     let appender = MetricsAppender::new(appender, metrics);
     let appender = AsyncAppender::new(appender, metrics, hooks);
 
     Ok(appender)
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+    use crate::logging::api::objects::{LogLevel, ServiceLogV1};
+    use conjure_object::Utc;
+    use futures_util::SinkExt;
+    use parking_lot::Mutex;
+
+    struct RecordingObserver(Mutex<Vec<(&'static str, Bytes)>>);
+
+    impl LogObserver for RecordingObserver {
+        fn observe(&self, log_type: &'static str, record: &Bytes) {
+            self.0.lock().push((log_type, record.clone()));
+        }
+    }
+
+    #[tokio::test]
+    async fn appender_notifies_observer_with_sls_log_type() {
+        let config = InstallConfig::builder()
+            .product_name("test")
+            .product_version("1.0.0")
+            .port(8080)
+            .context_path("/test")
+            .use_console_log(true)
+            .build()
+            .unwrap();
+        let metrics = MetricRegistry::new();
+        let observer = Arc::new(RecordingObserver(Mutex::new(Vec::new())));
+        let mut hooks = ShutdownHooks::new();
+
+        let mut appender =
+            appender::<ServiceLogV1>(&config, &metrics, Some(observer.clone()), &mut hooks)
+                .await
+                .unwrap();
+
+        let record = ServiceLogV1::builder()
+            .type_("service.1")
+            .level(LogLevel::Info)
+            .time(Utc::now())
+            .message("hello observer")
+            .build();
+        appender.send(record).await.unwrap();
+        appender.close().await.unwrap();
+
+        let observed = observer.0.lock();
+        assert_eq!(observed.len(), 1);
+        assert_eq!(observed[0].0, "service.1");
+        let parsed: serde_json::Value = serde_json::from_slice(&observed[0].1).unwrap();
+        assert_eq!(parsed["type"], "service.1");
+        assert_eq!(parsed["message"], "hello observer");
+    }
 }

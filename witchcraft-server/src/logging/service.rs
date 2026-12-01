@@ -13,6 +13,7 @@
 // limitations under the License.
 use crate::logging::api::objects::ServiceLogV1;
 use crate::logging::logger::{self, Appender};
+use crate::logging::LogObserver;
 use crate::shutdown_hooks::ShutdownHooks;
 use arc_swap::ArcSwap;
 use conjure_error::Error;
@@ -46,9 +47,10 @@ pub async fn init(
     metrics: &MetricRegistry,
     install: &InstallConfig,
     runtime: &Refreshable<LoggingConfig, Error>,
+    observer: Option<Arc<dyn LogObserver>>,
     hooks: &mut ShutdownHooks,
 ) -> Result<(), Error> {
-    let appender = logger::appender(install, metrics, hooks).await?;
+    let appender = logger::appender(install, metrics, observer, hooks).await?;
     let filter = Arc::new(ArcSwap::new(Arc::new(Filter::builder().build())));
     let subscription = runtime.subscribe({
         let filter = filter.clone();

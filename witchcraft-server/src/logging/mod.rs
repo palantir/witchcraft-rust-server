@@ -16,6 +16,7 @@
 use crate::extensions::AuditLogEntry;
 use crate::logging::api::objects::{AuditLogV3, EventLogV2, RequestLogV2};
 use crate::shutdown_hooks::ShutdownHooks;
+use bytes::Bytes;
 use conjure_error::Error;
 use conjure_serde::json;
 use futures::executor::block_on;
@@ -33,6 +34,23 @@ use witchcraft_server_config::install::InstallConfig;
 use witchcraft_server_config::runtime::LoggingConfig;
 
 pub use witchcraft_logging_api as api;
+
+/// An observer notified when serialized SLS log records are emitted.
+///
+/// Implementations are invoked on the server's background logging worker tasks after each record
+/// is serialized to JSON (including its trailing newline), and before it is written to the
+/// configured log destination (stdout or rolling files).
+///
+/// Implementations must not block, perform slow I/O, or panic, as doing so can delay or halt
+/// flushing of log streams (including `audit.3`). Forward records onto a bounded, non-blocking
+/// channel (dropping when full) if asynchronous processing is needed.
+pub trait LogObserver: 'static + Sync + Send {
+    /// Observes a single serialized JSON log record (including its trailing newline).
+    ///
+    /// `log_type` is the SLS log type (for example `"service.1"`, `"request.2"`, `"metric.1"`,
+    /// `"trace.1"`, `"audit.3"`, or `"event.2"`).
+    fn observe(&self, log_type: &'static str, record: &Bytes);
+}
 
 mod cleanup;
 mod format;
@@ -64,16 +82,17 @@ pub(crate) async fn init(
     metrics: &Arc<MetricRegistry>,
     install: &InstallConfig,
     runtime: &Refreshable<LoggingConfig, Error>,
+    observer: Option<Arc<dyn LogObserver>>,
     hooks: &mut ShutdownHooks,
 ) -> Result<Loggers, Error> {
-    metric::init(metrics, install, hooks).await?;
-    service::init(metrics, install, runtime, hooks).await?;
-    trace::init(metrics, install, runtime, hooks).await?;
-    let request_logger = logger::appender(install, metrics, hooks).await?;
+    metric::init(metrics, install, observer.clone(), hooks).await?;
+    service::init(metrics, install, runtime, observer.clone(), hooks).await?;
+    trace::init(metrics, install, runtime, observer.clone(), hooks).await?;
+    let request_logger = logger::appender(install, metrics, observer.clone(), hooks).await?;
     let request_logger = Arc::new(request_logger);
-    let audit_logger = logger::appender(install, metrics, hooks).await?;
+    let audit_logger = logger::appender(install, metrics, observer.clone(), hooks).await?;
     let audit_logger = Arc::new(Mutex::new(audit_logger));
-    let event_logger = logger::appender(install, metrics, hooks).await?;
+    let event_logger = logger::appender(install, metrics, observer, hooks).await?;
 
     REQUEST_LOGGER
         .set(request_logger.clone())
