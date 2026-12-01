@@ -13,10 +13,12 @@
 // limitations under the License.
 use crate::logging::api::objects::{Annotation, Endpoint, Span, TraceLogV1};
 use crate::logging::logger::{self, Appender};
+use crate::logging::LogObserver;
 use crate::shutdown_hooks::ShutdownHooks;
 use conjure_error::Error;
 use conjure_object::{SafeLong, Utc};
 use refreshable::Refreshable;
+use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 use witchcraft_metrics::MetricRegistry;
 use witchcraft_server_config::install::InstallConfig;
@@ -30,9 +32,10 @@ pub async fn init(
     metrics: &MetricRegistry,
     install: &InstallConfig,
     runtime: &Refreshable<LoggingConfig, Error>,
+    observer: Option<Arc<dyn LogObserver>>,
     hooks: &mut ShutdownHooks,
 ) -> Result<(), Error> {
-    let appender = logger::appender(install, metrics, hooks).await?;
+    let appender = logger::appender(install, metrics, observer, hooks).await?;
     let sampler = WitchcraftSampler {
         trace_rate: runtime.map(|c| c.trace_rate()),
     };

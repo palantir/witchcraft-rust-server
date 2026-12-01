@@ -364,6 +364,7 @@ use crate::health::minidump::MinidumpHealthCheck;
 use crate::health::panics::PanicsHealthCheck;
 use crate::health::service_dependency::ServiceDependencyHealthCheck;
 use crate::health::HealthCheckRegistry;
+use crate::logging::LogObserver;
 use crate::readiness::ReadinessCheckRegistry;
 use crate::server::Listener;
 use crate::shutdown_hooks::ShutdownHooks;
@@ -419,6 +420,7 @@ impl NodeSelectionStrategy {
 pub struct Builder {
     conjure_runtime: Arc<ConjureRuntime>,
     recommended_node_selection_strategies: Vec<NodeSelectionStrategy>,
+    log_observer: Option<Arc<dyn LogObserver>>,
 }
 
 impl Builder {
@@ -470,6 +472,42 @@ impl Builder {
         strategies: impl IntoIterator<Item = NodeSelectionStrategy>,
     ) -> Self {
         self.recommended_node_selection_strategies = strategies.into_iter().collect();
+        self
+    }
+
+    /// Sets an observer notified whenever a serialized SLS log record is emitted.
+    ///
+    /// The observer tees records from every SLS log stream (`service.1`, `request.2`, `metric.1`,
+    /// `trace.1`, `audit.3`, `event.2`) without altering or replacing the configured log
+    /// destination (stdout or rolling files).
+    ///
+    /// Logging appenders are process-global and initialized before the server's `init` callback
+    /// runs. See [`LogObserver`] for non-blocking requirements.
+    ///
+    /// ```no_run
+    /// use bytes::Bytes;
+    /// use conjure_error::Error;
+    /// use refreshable::Refreshable;
+    /// use std::sync::Arc;
+    /// use witchcraft_server::config::{install::InstallConfig, runtime::RuntimeConfig};
+    /// use witchcraft_server::logging::LogObserver;
+    /// use witchcraft_server::{Builder, Witchcraft};
+    ///
+    /// struct MyObserver;
+    ///
+    /// impl LogObserver for MyObserver {
+    ///     fn observe(&self, _log_type: &'static str, _record: &Bytes) {}
+    /// }
+    /// # fn init(_: InstallConfig, _: Refreshable<RuntimeConfig, Error>, _: &mut Witchcraft) -> Result<(), Error> {
+    /// #     Ok(())
+    /// # }
+    /// Builder::new()
+    ///     .log_observer(Arc::new(MyObserver))
+    ///     .init(init);
+    /// ```
+    #[inline]
+    pub fn log_observer(mut self, observer: Arc<dyn LogObserver>) -> Self {
+        self.log_observer = Some(observer);
         self
     }
 
@@ -529,6 +567,7 @@ impl Builder {
                     conjure_runtime: self.conjure_runtime,
                     recommended_node_selection_strategies: self
                         .recommended_node_selection_strategies,
+                    log_observer: self.log_observer,
                     ..InitOptions::default()
                 },
             ) {
@@ -684,6 +723,7 @@ pub mod in_memory_testing {
                         conjure_runtime: self.conjure_runtime,
                         recommended_node_selection_strategies: self
                             .recommended_node_selection_strategies,
+                        log_observer: self.log_observer,
                     },
                 ) {
                     Ok(witchcraft) => witchcraft,
@@ -742,6 +782,7 @@ struct InitOptions {
     thread_prefix: Option<String>,
     conjure_runtime: Arc<ConjureRuntime>,
     recommended_node_selection_strategies: Vec<NodeSelectionStrategy>,
+    log_observer: Option<Arc<dyn LogObserver>>,
 }
 
 /// Process-global state
@@ -822,11 +863,13 @@ where
 
     // Perform process-global initialization exactly once, by the first server to reach this.
     let mut init_error = None;
+    let mut log_observer = init_options.log_observer;
     let globals_result = GLOBALS.get_or_init(|| {
         let logging_res = handle.block_on(logging::init(
             &metrics,
             install_config.as_ref(),
             &runtime_config.map(|c| c.as_ref().logging().clone()),
+            log_observer.take(),
             runtime.logger_shutdown.as_mut().unwrap(),
         ));
 

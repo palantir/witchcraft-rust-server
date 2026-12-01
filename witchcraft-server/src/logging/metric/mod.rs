@@ -15,6 +15,7 @@ use crate::logging::api::objects::MetricLogV1;
 use crate::logging::logger::r#async::Closed;
 use crate::logging::logger::{self, Appender};
 use crate::logging::metric::gauge_reporter::GaugeReporter;
+use crate::logging::LogObserver;
 use crate::shutdown_hooks::ShutdownHooks;
 use conjure_error::Error;
 use futures_sink::Sink;
@@ -39,9 +40,10 @@ const LOG_INTERVAL: Duration = Duration::from_secs(30);
 pub async fn init(
     metrics: &Arc<MetricRegistry>,
     install: &InstallConfig,
+    observer: Option<Arc<dyn LogObserver>>,
     hooks: &mut ShutdownHooks,
 ) -> Result<(), Error> {
-    let appender = logger::appender(install, metrics, hooks).await?;
+    let appender = logger::appender(install, metrics, observer, hooks).await?;
     task::spawn(log_metrics(appender, metrics.clone()));
 
     Ok(())
