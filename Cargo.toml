@@ -1,5 +1,5 @@
 [workspace.package]
-version = "6.18.0"
+version = "6.19.0"
 
 [workspace]
 resolver = "2"
