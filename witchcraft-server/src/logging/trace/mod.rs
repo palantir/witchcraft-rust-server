@@ -13,6 +13,7 @@
 // limitations under the License.
 use crate::logging::api::objects::{Annotation, Endpoint, Span, TraceLogV1};
 use crate::logging::logger::{self, Appender};
+use crate::logging::LogAppenderFactory;
 use crate::shutdown_hooks::ShutdownHooks;
 use conjure_error::Error;
 use conjure_object::{SafeLong, Utc};
@@ -30,9 +31,10 @@ pub async fn init(
     metrics: &MetricRegistry,
     install: &InstallConfig,
     runtime: &Refreshable<LoggingConfig, Error>,
+    factory: Option<&dyn LogAppenderFactory>,
     hooks: &mut ShutdownHooks,
 ) -> Result<(), Error> {
-    let appender = logger::appender(install, metrics, hooks).await?;
+    let appender = logger::appender(install, metrics, factory, hooks).await?;
     let sampler = WitchcraftSampler {
         trace_rate: runtime.map(|c| c.trace_rate()),
     };

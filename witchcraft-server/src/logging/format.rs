@@ -14,11 +14,13 @@
 use crate::logging::api::objects::{
     AuditLogV3, EventLogV2, LogLevel, MetricLogV1, RequestLogV2, ServiceLogV1, TraceLogV1,
 };
+use crate::logging::LogType;
 use std::marker::PhantomData;
 use std::sync::Arc;
 use witchcraft_metrics::{Meter, MetricId, MetricRegistry};
 
 pub trait LogFormat: Sized {
+    const LOG_TYPE: LogType;
     const TYPE: &'static str;
     const FILE_STEM: &'static str;
     const SIZE_LIMIT_GB: u32;
@@ -34,6 +36,7 @@ pub trait ReportLog<T> {
 }
 
 impl LogFormat for MetricLogV1 {
+    const LOG_TYPE: LogType = LogType::Metric;
     const TYPE: &'static str = "metric.1";
     const FILE_STEM: &'static str = "metric";
     const SIZE_LIMIT_GB: u32 = 1;
@@ -43,6 +46,7 @@ impl LogFormat for MetricLogV1 {
 }
 
 impl LogFormat for RequestLogV2 {
+    const LOG_TYPE: LogType = LogType::Request;
     const TYPE: &'static str = "request.2";
     const FILE_STEM: &'static str = "request";
     const SIZE_LIMIT_GB: u32 = 5;
@@ -52,6 +56,7 @@ impl LogFormat for RequestLogV2 {
 }
 
 impl LogFormat for ServiceLogV1 {
+    const LOG_TYPE: LogType = LogType::Service;
     const TYPE: &'static str = "service.1";
     const FILE_STEM: &'static str = "service";
     const SIZE_LIMIT_GB: u32 = 5;
@@ -61,6 +66,7 @@ impl LogFormat for ServiceLogV1 {
 }
 
 impl LogFormat for TraceLogV1 {
+    const LOG_TYPE: LogType = LogType::Trace;
     const TYPE: &'static str = "trace.1";
     const FILE_STEM: &'static str = "trace";
     const SIZE_LIMIT_GB: u32 = 1;
@@ -70,6 +76,7 @@ impl LogFormat for TraceLogV1 {
 }
 
 impl LogFormat for AuditLogV3 {
+    const LOG_TYPE: LogType = LogType::Audit;
     const TYPE: &'static str = "audit.3";
 
     const FILE_STEM: &'static str = "audit.3";
@@ -82,6 +89,7 @@ impl LogFormat for AuditLogV3 {
 }
 
 impl LogFormat for EventLogV2 {
+    const LOG_TYPE: LogType = LogType::Event;
     const TYPE: &'static str = "event.2";
     const FILE_STEM: &'static str = "event";
     const SIZE_LIMIT_GB: u32 = 5;

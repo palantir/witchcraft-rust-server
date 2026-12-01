@@ -364,6 +364,7 @@ use crate::health::minidump::MinidumpHealthCheck;
 use crate::health::panics::PanicsHealthCheck;
 use crate::health::service_dependency::ServiceDependencyHealthCheck;
 use crate::health::HealthCheckRegistry;
+use crate::logging::LogAppenderFactory;
 use crate::readiness::ReadinessCheckRegistry;
 use crate::server::Listener;
 use crate::shutdown_hooks::ShutdownHooks;
@@ -419,6 +420,7 @@ impl NodeSelectionStrategy {
 pub struct Builder {
     conjure_runtime: Arc<ConjureRuntime>,
     recommended_node_selection_strategies: Vec<NodeSelectionStrategy>,
+    log_appender_factory: Option<Box<dyn LogAppenderFactory>>,
 }
 
 impl Builder {
@@ -470,6 +472,40 @@ impl Builder {
         strategies: impl IntoIterator<Item = NodeSelectionStrategy>,
     ) -> Self {
         self.recommended_node_selection_strategies = strategies.into_iter().collect();
+        self
+    }
+
+    /// Sets a factory used to customize or wrap the underlying byte sinks for SLS log appenders.
+    ///
+    /// Each SLS log stream (`service.1`, `request.2`, `metric.1`, `trace.1`, `audit.3`, `event.2`)
+    /// asks the factory for a [`LogAppender`](logging::LogAppender): it may keep Witchcraft's
+    /// default sink (stdout or rolling files), replace it with a custom [`LogSink`](logging::LogSink),
+    /// or wrap the default sink (for example with `SinkExt::fanout`).
+    ///
+    /// Logging appenders are process-global and initialized before the server's `init` callback
+    /// runs.
+    ///
+    /// ```no_run
+    /// use conjure_error::Error;
+    /// use refreshable::Refreshable;
+    /// use witchcraft_server::config::{install::InstallConfig, runtime::RuntimeConfig};
+    /// use witchcraft_server::logging::{LogAppender, LogType};
+    /// use witchcraft_server::{Builder, Witchcraft};
+    /// # fn init(_: InstallConfig, _: Refreshable<RuntimeConfig, Error>, _: &mut Witchcraft) -> Result<(), Error> {
+    /// #     Ok(())
+    /// # }
+    /// Builder::new()
+    ///     .log_appender_factory(|log_type| match log_type {
+    ///         LogType::Service => LogAppender::Default,
+    ///         _ => LogAppender::Default,
+    ///     })
+    ///     .init(init);
+    /// ```
+    pub fn log_appender_factory<F>(mut self, factory: F) -> Self
+    where
+        F: LogAppenderFactory,
+    {
+        self.log_appender_factory = Some(Box::new(factory));
         self
     }
 
@@ -529,6 +565,7 @@ impl Builder {
                     conjure_runtime: self.conjure_runtime,
                     recommended_node_selection_strategies: self
                         .recommended_node_selection_strategies,
+                    log_appender_factory: self.log_appender_factory,
                     ..InitOptions::default()
                 },
             ) {
@@ -684,6 +721,7 @@ pub mod in_memory_testing {
                         conjure_runtime: self.conjure_runtime,
                         recommended_node_selection_strategies: self
                             .recommended_node_selection_strategies,
+                        log_appender_factory: self.log_appender_factory,
                     },
                 ) {
                     Ok(witchcraft) => witchcraft,
@@ -742,6 +780,7 @@ struct InitOptions {
     thread_prefix: Option<String>,
     conjure_runtime: Arc<ConjureRuntime>,
     recommended_node_selection_strategies: Vec<NodeSelectionStrategy>,
+    log_appender_factory: Option<Box<dyn LogAppenderFactory>>,
 }
 
 /// Process-global state
@@ -827,6 +866,7 @@ where
             &metrics,
             install_config.as_ref(),
             &runtime_config.map(|c| c.as_ref().logging().clone()),
+            init_options.log_appender_factory.as_deref(),
             runtime.logger_shutdown.as_mut().unwrap(),
         ));
 
