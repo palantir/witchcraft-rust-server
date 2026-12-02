@@ -167,6 +167,7 @@ where
     true
 }
 
+#[allow(clippy::large_enum_variant)]
 enum State {
     Compressing(GzEncoder<Writer<BytesMut>>),
     Last(Frame<Bytes>),
