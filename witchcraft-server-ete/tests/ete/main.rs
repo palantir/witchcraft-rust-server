@@ -23,6 +23,10 @@ use std::str;
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 use tokio::time;
+use tokio_rustls::rustls::crypto::aws_lc_rs::cipher_suite::TLS13_AES_256_GCM_SHA384;
+use tokio_rustls::rustls::crypto::aws_lc_rs::kx_group::{MLKEM1024, MLKEM768, X25519MLKEM768};
+use tokio_rustls::rustls::crypto::SupportedKxGroup;
+use tokio_rustls::rustls::ProtocolVersion;
 
 mod server;
 
@@ -601,6 +605,61 @@ async fn management_port() {
                 .unwrap();
 
             assert_eq!(response.status(), StatusCode::NOT_FOUND);
+
+            server.shutdown().await;
+        })
+        .await;
+}
+
+/// ML-DSA-87, ML-KEM-1024, and AES-256-GCM with SHA-384 make up the CNSA 2.0 suite.
+#[tokio::test]
+async fn post_quantum_cnsa() {
+    post_quantum(MLKEM1024).await;
+}
+
+#[tokio::test]
+async fn post_quantum_mlkem768_kx() {
+    post_quantum(MLKEM768).await;
+}
+
+#[tokio::test]
+async fn post_quantum_hybrid_kx() {
+    post_quantum(X25519MLKEM768).await;
+}
+
+async fn post_quantum(kx_group: &'static dyn SupportedKxGroup) {
+    Server::builder()
+        .post_quantum(kx_group)
+        .with(|server| async move {
+            let stream = server.tls_stream().await.unwrap();
+            let connection = stream.get_ref().1;
+            assert_eq!(
+                connection.protocol_version(),
+                Some(ProtocolVersion::TLSv1_3)
+            );
+            assert_eq!(
+                connection.negotiated_key_exchange_group().unwrap().name(),
+                kx_group.name(),
+            );
+            assert_eq!(
+                connection.negotiated_cipher_suite().unwrap().suite(),
+                TLS13_AES_256_GCM_SHA384.suite(),
+            );
+
+            // The endpoint is guarded by TlsClientAuthenticationService, so this only succeeds if
+            // the server validated the client's ML-DSA certificate.
+            let request = Request::builder()
+                .uri("/witchcraft-ete/api/clientAuth")
+                .body(Empty::<Bytes>::new())
+                .unwrap();
+            let response = server
+                .client()
+                .await
+                .unwrap()
+                .send_request(request)
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
 
             server.shutdown().await;
         })

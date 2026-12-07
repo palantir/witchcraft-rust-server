@@ -71,6 +71,8 @@ pin-project = "1"
 rand = "0.10"
 refreshable = "2"
 regex = "1"
+# Only used through tokio-rustls's reexport. 0.23.44 enables ML-DSA certificates by default.
+rustls = { version = "0.23.44", default-features = false }
 rustls-pemfile = "2"
 rustls-pki-types = "1.11.0"
 rustls-webpki = "0.103"

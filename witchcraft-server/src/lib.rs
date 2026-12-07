@@ -295,8 +295,9 @@
 //!
 //! ## TLS
 //!
-//! * `tls.handshake (context: server, protocol: <protocol>, cipher: <cipher>)` (meter) - The rate of TLS handshakes
-//!   completed by the HTTP server.
+//! * `tls.handshake (context: server, protocol: <protocol>, cipher: <cipher>, keyExchange: <keyExchange>)` (meter) -
+//!   The rate of TLS handshakes completed by the HTTP server. `keyExchange` is the key exchange group (e.g.
+//!   `X25519MLKEM768`), or `none` for resumed TLS 1.2 sessions.
 //!
 //! ## Server
 //!

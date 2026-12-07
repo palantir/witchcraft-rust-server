@@ -13,16 +13,21 @@
 // limitations under the License.
 #![recursion_limit = "256"]
 use crate::audit_service::AuditService;
+use crate::client_auth_service::ClientAuthService;
 use crate::conjure::endpoints::{AsyncTestServiceEndpoints, TestServiceEndpoints};
 use conjure_error::Error;
 use refreshable::Refreshable;
+use std::collections::HashSet;
 use std::env;
+use std::sync::Arc;
 use witchcraft_server::config::install::InstallConfig;
 use witchcraft_server::config::runtime::RuntimeConfig;
+use witchcraft_server::tls::TlsClientAuthenticationService;
 use witchcraft_server::{NodeSelectionStrategy, Witchcraft};
 
 mod async_handler;
 mod audit_service;
+mod client_auth_service;
 mod handler;
 
 #[allow(dead_code, warnings)]
@@ -38,14 +43,20 @@ fn main(
     _: Refreshable<RuntimeConfig, Error>,
     wc: &mut Witchcraft,
 ) -> Result<(), Error> {
+    let trusted_client_names = Arc::new(Refreshable::new(HashSet::from(["client".to_string()])).0);
+    let client_auth_service =
+        TlsClientAuthenticationService::new(ClientAuthService, trusted_client_names);
+
     match &*env::var("HANDLER_TYPE").unwrap() {
         "async" => {
             wc.api(AsyncTestServiceEndpoints::new(async_handler::TestResource));
             wc.api(AuditService);
+            wc.api(client_auth_service);
         }
         "blocking" => {
             wc.blocking_api(TestServiceEndpoints::new(handler::TestResource));
             wc.blocking_api(AuditService);
+            wc.blocking_api(client_auth_service);
         }
         ty => panic!("invalid handler type {ty}"),
     }

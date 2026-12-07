@@ -27,12 +27,14 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
-use std::{env, fs, thread};
+use std::{fs, thread};
 use tempfile::TempDir;
 use tokio::net::TcpStream;
 use tokio::sync::oneshot;
 use tokio::{task, time};
-use tokio_rustls::rustls::crypto::aws_lc_rs;
+use tokio_rustls::client::TlsStream;
+use tokio_rustls::rustls::crypto::{aws_lc_rs, CryptoProvider, SupportedKxGroup};
+use tokio_rustls::rustls::version::TLS13;
 use tokio_rustls::rustls::{ClientConfig, KeyLogFile, RootCertStore};
 use tokio_rustls::TlsConnector;
 use witchcraft_server::logging::api::objects::{AuditLogV3, LogLevel, RequestLogV2, ServiceLogV1};
@@ -61,15 +63,62 @@ fn setup_config(dir: &Path, builder: &Builder, port: u16) {
                     .management_port
                     .map_or("null".to_string(), |p| p.to_string()),
             )
-            .replace("<HTTP2>", &builder.http2.to_string()),
+            .replace("<HTTP2>", &builder.http2.to_string())
+            .replace(
+                "<CLIENT_AUTH_TRUSTSTORE>",
+                // An empty object uses the default path of var/security/ca.cer.
+                if builder.post_quantum.is_some() {
+                    "{}"
+                } else {
+                    "null"
+                },
+            ),
     )
     .unwrap();
     fs::write(conf.join("runtime.yml"), include_str!("runtime.yml")).unwrap();
 
     let security = dir.join("var/security");
     fs::create_dir_all(&security).unwrap();
-    fs::write(security.join("cert.cer"), include_str!("cert.cer")).unwrap();
-    fs::write(security.join("key.pem"), include_str!("key.pem")).unwrap();
+    if builder.post_quantum.is_some() {
+        fs::write(security.join("cert.cer"), include_str!("pq/server.cer")).unwrap();
+        fs::write(security.join("key.pem"), include_str!("pq/server-key.pem")).unwrap();
+        fs::write(security.join("ca.cer"), include_str!("pq/ca.cer")).unwrap();
+    } else {
+        fs::write(security.join("cert.cer"), include_str!("cert.cer")).unwrap();
+        fs::write(security.join("key.pem"), include_str!("key.pem")).unwrap();
+    }
+}
+
+/// Creates a client config which only supports post-quantum algorithms.
+///
+/// The PKI in `pq/` uses ML-DSA-87 throughout, as required by CNSA 2.0, so the server's certificate chain and handshake
+/// signature can only be verified with ML-DSA. The client authenticates with an ML-DSA
+/// certificate, and the only key exchange group it offers is `kx_group`.
+fn post_quantum_client_config(kx_group: &'static dyn SupportedKxGroup) -> ClientConfig {
+    let provider = CryptoProvider {
+        kx_groups: vec![kx_group],
+        ..aws_lc_rs::default_provider()
+    };
+
+    let mut roots = RootCertStore::empty();
+    let certs = rustls_pemfile::certs(&mut include_bytes!("pq/ca.cer").as_slice())
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    roots.add_parsable_certificates(certs);
+
+    let cert_chain = rustls_pemfile::certs(&mut include_bytes!("pq/client.cer").as_slice())
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    let key = rustls_pemfile::private_key(&mut include_bytes!("pq/client-key.pem").as_slice())
+        .unwrap()
+        .unwrap();
+
+    ClientConfig::builder_with_provider(Arc::new(provider))
+        .with_protocol_versions(&[&TLS13])
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_client_auth_cert(cert_chain, key)
+        .unwrap()
 }
 
 pub struct Server {
@@ -103,6 +152,7 @@ impl Server {
             management_port: None,
             http2: false,
             recommend_node_selection: false,
+            post_quantum: None,
         }
     }
 
@@ -120,12 +170,7 @@ impl Server {
 
         setup_config(dir.path(), builder, port);
 
-        let binary = env::current_exe()
-            .unwrap()
-            .parent()
-            .unwrap()
-            .join("../witchcraft-server-ete");
-        let mut command = Command::new(binary);
+        let mut command = Command::new(env!("CARGO_BIN_EXE_witchcraft-server-ete"));
         command
             .current_dir(dir.path())
             .env("HANDLER_TYPE", handler_type)
@@ -153,20 +198,25 @@ impl Server {
             let _ = tx.send(buf);
         });
 
-        let mut roots = RootCertStore::empty();
-        let certs = fs::read(dir.path().join("var/security/cert.cer")).unwrap();
-        let certs = rustls_pemfile::certs(&mut &*certs)
-            .collect::<Result<Vec<_>, _>>()
-            .unwrap();
-        roots.add_parsable_certificates(certs);
+        let mut client_config = match builder.post_quantum {
+            Some(kx_group) => post_quantum_client_config(kx_group),
+            None => {
+                let mut roots = RootCertStore::empty();
+                let certs = fs::read(dir.path().join("var/security/cert.cer")).unwrap();
+                let certs = rustls_pemfile::certs(&mut &*certs)
+                    .collect::<Result<Vec<_>, _>>()
+                    .unwrap();
+                roots.add_parsable_certificates(certs);
 
-        // Both ring and aws-lc-rs are in the dependency graph, so rustls can't pick a default provider.
-        let mut client_config =
-            ClientConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
-                .with_safe_default_protocol_versions()
-                .unwrap()
-                .with_root_certificates(roots)
-                .with_no_client_auth();
+                // Both ring and aws-lc-rs are in the dependency graph, so rustls can't pick a
+                // default provider.
+                ClientConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
+                    .with_safe_default_protocol_versions()
+                    .unwrap()
+                    .with_root_certificates(roots)
+                    .with_no_client_auth()
+            }
+        };
 
         if builder.http2 {
             client_config.alpn_protocols = vec![b"h2".to_vec()];
@@ -237,6 +287,23 @@ impl Server {
         self.client_inner(self.management_port.unwrap()).await
     }
 
+    /// Opens a TLS connection to the server without starting an HTTP session on it.
+    pub async fn tls_stream(&self) -> Result<TlsStream<TcpStream>, Box<dyn Error + Sync + Send>> {
+        self.tls_stream_inner(self.port).await
+    }
+
+    async fn tls_stream_inner(
+        &self,
+        port: u16,
+    ) -> Result<TlsStream<TcpStream>, Box<dyn Error + Sync + Send>> {
+        let stream = TcpStream::connect(("127.0.0.1", port)).await?;
+        let stream = self
+            .connector
+            .connect("localhost".try_into().unwrap(), stream)
+            .await?;
+        Ok(stream)
+    }
+
     async fn client_inner<B>(
         &self,
         port: u16,
@@ -246,11 +313,7 @@ impl Server {
         B::Data: Send,
         B::Error: Into<Box<dyn error::Error + Sync + Send>>,
     {
-        let stream = TcpStream::connect(("127.0.0.1", port)).await?;
-        let stream = self
-            .connector
-            .connect("localhost".try_into().unwrap(), stream)
-            .await?;
+        let stream = self.tls_stream_inner(port).await?;
 
         if self.http2 {
             let (client, connection) = http2::Builder::new(TokioExecutor::new())
@@ -321,6 +384,7 @@ pub struct Builder {
     management_port: Option<u16>,
     http2: bool,
     recommend_node_selection: bool,
+    post_quantum: Option<&'static dyn SupportedKxGroup>,
 }
 
 impl Builder {
@@ -336,6 +400,15 @@ impl Builder {
 
     pub fn http2(mut self, http2: bool) -> Self {
         self.http2 = http2;
+        self
+    }
+
+    /// Configures the server and client to use only post-quantum algorithms.
+    ///
+    /// The server uses an ML-DSA certificate and trusts ML-DSA client certificates. The client
+    /// presents an ML-DSA certificate and only offers `kx_group` for key exchange.
+    pub fn post_quantum(mut self, kx_group: &'static dyn SupportedKxGroup) -> Self {
+        self.post_quantum = Some(kx_group);
         self
     }
 
