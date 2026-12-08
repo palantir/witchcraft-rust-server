@@ -28,7 +28,7 @@ use tokio_rustls::rustls::crypto::aws_lc_rs::cipher_suite::{
     TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384, TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
 };
 use tokio_rustls::rustls::crypto::aws_lc_rs::kx_group::{
-    SECP256R1, SECP384R1, X25519, X25519MLKEM768,
+    MLKEM1024, MLKEM768, SECP256R1, SECP256R1MLKEM768, SECP384R1, X25519, X25519MLKEM768,
 };
 use tokio_rustls::rustls::crypto::{aws_lc_rs, CryptoProvider, SupportedKxGroup};
 use tokio_rustls::rustls::server::WebPkiClientVerifier;
@@ -52,8 +52,18 @@ static CIPHER_SUITES: [SupportedCipherSuite; 9] = [
     TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
 ];
 
-// rustls selects the group in the client's preference order, so the order here doesn't matter.
-static KX_GROUPS: [&dyn SupportedKxGroup; 4] = [X25519, SECP256R1, SECP384R1, X25519MLKEM768];
+// rustls selects the group in the client's preference order, so the order here only documents our
+// own preference, which matches conjure-runtime's default: hybrid post-quantum first, then pure
+// post-quantum (MLKEM1024, required by CNSA 2.0, and then MLKEM768), then classical.
+static KX_GROUPS: [&dyn SupportedKxGroup; 7] = [
+    X25519MLKEM768,
+    SECP256R1MLKEM768,
+    MLKEM1024,
+    MLKEM768,
+    X25519,
+    SECP256R1,
+    SECP384R1,
+];
 
 static PROTOCOL_VERSIONS: [&SupportedProtocolVersion; 2] = [&TLS12, &TLS13];
 
