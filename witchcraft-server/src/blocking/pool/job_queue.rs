@@ -115,7 +115,8 @@ mod test {
         let start = Instant::now();
         assert_eq!(queue.pop_until(start + Duration::from_millis(10)), None);
         let elapsed = start.elapsed();
-        assert!(elapsed >= Duration::from_millis(10) && elapsed < Duration::from_millis(20));
+        // The upper bound is loose since Windows's timer granularity is ~15ms.
+        assert!(elapsed >= Duration::from_millis(10) && elapsed < Duration::from_millis(100));
     }
 
     #[test]
