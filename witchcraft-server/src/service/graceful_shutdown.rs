@@ -22,7 +22,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll, Waker};
-use tokio_util::sync::CancellationToken;
+use tokio::sync::watch;
 
 use super::hyper::ShutdownService;
 
@@ -35,7 +35,7 @@ pub struct GracefulShutdownLayer {
 impl GracefulShutdownLayer {
     pub fn new(hooks: &mut ShutdownHooks) -> Self {
         let shared = Arc::new(Shared {
-            cancellation_token: CancellationToken::new(),
+            shutdown: watch::Sender::new(false),
             state: Mutex::new(State {
                 connections: 0,
                 waker: None,
@@ -45,7 +45,7 @@ impl GracefulShutdownLayer {
         hooks.push({
             let shared = shared.clone();
             async move {
-                shared.cancellation_token.cancel();
+                shared.shutdown.send_replace(true);
 
                 future::poll_fn(|cx| {
                     let mut state = shared.state.lock();
@@ -100,7 +100,19 @@ where
             _guard: Guard {
                 state: &self.shared.state,
             },
-            shutdown: self.shared.cancellation_token.cancelled().fuse(),
+            // Like tonic's server, each connection gets its own receiver of a watch channel:
+            // https://github.com/hyperium/tonic/blob/tonic-v0.14.9/tonic/src/transport/server/mod.rs#L946-L1007
+            // A CancellationToken's `cancelled()` future takes two process-wide locks every time it is polled, and
+            // this future is polled on every wake of every connection. A watch receiver locks one of 8 shards.
+            // Unlike tonic's `changed()`, `wait_for` also sees a shutdown that started before this connection
+            // subscribed.
+            shutdown: {
+                let mut rx = self.shared.shutdown.subscribe();
+                async move {
+                    let _ = rx.wait_for(|&shutting_down| shutting_down).await;
+                }
+            }
+            .fuse(),
             inner: self.inner.call(req),
         }
         .await
@@ -156,7 +168,8 @@ struct State {
 }
 
 struct Shared {
-    cancellation_token: CancellationToken,
+    /// `true` once shutdown has started.
+    shutdown: watch::Sender<bool>,
     state: Mutex<State>,
 }
 
@@ -263,5 +276,24 @@ mod test {
         b.await.unwrap();
         c.await.unwrap();
         assert_eq!(start.elapsed(), Duration::from_secs(0));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn call_after_shutdown_started() {
+        let mut hooks = ShutdownHooks::new();
+
+        let service = GracefulShutdownLayer::new(&mut hooks).layer(TestService);
+
+        // With no connections, the hook starts the shutdown and completes right away.
+        hooks.await;
+
+        let start = Instant::now();
+        service
+            .call(TestFuture::new(
+                Duration::from_secs(1000),
+                Duration::from_secs(1),
+            ))
+            .await;
+        assert_eq!(start.elapsed(), Duration::from_secs(1));
     }
 }
