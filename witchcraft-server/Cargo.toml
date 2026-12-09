@@ -98,6 +98,7 @@ tokio = { version = "1.37", features = [
     "macros",
     "rt-multi-thread",
     "signal",
+    "sync",
     "time",
 ] }
 tracing = { version = "0.1", features = ["log"] }
