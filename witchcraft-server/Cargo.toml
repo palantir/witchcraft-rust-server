@@ -111,7 +111,7 @@ witchcraft-server-macros = { version = "6.22.0", path = "../witchcraft-server-ma
 zipkin = "1.0"
 
 [target.'cfg(not(windows))'.dependencies]
-tikv-jemalloc-ctl = { version = "0.7", features = [
+tikv-jemalloc-ctl = { version = "0.8", features = [
     "stats",
     "use_std",
 ], optional = true }
