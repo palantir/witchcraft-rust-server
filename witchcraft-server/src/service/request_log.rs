@@ -18,12 +18,14 @@ use crate::logging::{self, Appender};
 use crate::service::routing::Route;
 use crate::service::{Layer, Service};
 use bytes::Buf;
+use conjure_error::Error;
 use conjure_http::SafeParams;
 use conjure_object::{Any, SafeLong, Utc};
 use futures_util::ready;
 use http::{Request, Response};
 use http_body::{Body, Frame};
 use pin_project::pin_project;
+use refreshable::Refreshable;
 use serde::Deserialize;
 use std::mem;
 use std::pin::Pin;
@@ -32,6 +34,7 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 use tokio::time::Instant;
 use witchcraft_log::mdc;
+use witchcraft_server_config::runtime::RequestLoggingMode;
 
 const USER_AGENT: &str = "User-Agent";
 const BROWSER_USER_AGENT: &str = "Browser-User-Agent";
@@ -69,15 +72,20 @@ const MDC_KEYS: &[&str] = &[logging::REQUEST_ID_KEY, logging::SAMPLED_KEY];
 
 /// A layer which records request logs.
 ///
-/// It must be installed after routing and logger MDC initialization. It will add the contents of the response's
-/// [`SafeParams`] extension as safe parameters.
+/// It must be installed after routing, trace propagation, and logger MDC initialization. It will add the contents of the
+/// response's [`SafeParams`] extension as safe parameters. Requests are filtered according to the runtime-configured
+/// [`RequestLoggingMode`], which is checked as each request completes.
 pub struct RequestLogLayer {
     appender: Arc<Appender<RequestLogV2>>,
+    mode: Arc<Refreshable<RequestLoggingMode, Error>>,
 }
 
 impl RequestLogLayer {
-    pub fn new(appender: Arc<Appender<RequestLogV2>>) -> Self {
-        RequestLogLayer { appender }
+    pub fn new(
+        appender: Arc<Appender<RequestLogV2>>,
+        mode: Arc<Refreshable<RequestLoggingMode, Error>>,
+    ) -> Self {
+        RequestLogLayer { appender, mode }
     }
 }
 
@@ -88,6 +96,7 @@ impl<S> Layer<S> for RequestLogLayer {
         RequestLogService {
             inner,
             appender: self.appender,
+            mode: self.mode,
         }
     }
 }
@@ -95,6 +104,7 @@ impl<S> Layer<S> for RequestLogLayer {
 pub struct RequestLogService<S> {
     inner: S,
     appender: Arc<Appender<RequestLogV2>>,
+    mode: Arc<Refreshable<RequestLoggingMode, Error>>,
 }
 
 impl<S, B1, B2> Service<Request<B1>> for RequestLogService<S>
@@ -137,6 +147,8 @@ where
             .safe()
             .get(logging::mdc::TRACE_ID_KEY)
             .and_then(|v| TraceId::deserialize(v.clone()).ok());
+
+        let sampled = zipkin::current().is_some_and(|c| c.sampled() == Some(true));
 
         let mut params = vec![];
 
@@ -202,6 +214,8 @@ where
             request_size: Arc::new(AtomicI64::new(0)),
             response_size: 0,
             appender: self.appender.clone(),
+            mode: self.mode.clone(),
+            sampled,
         };
 
         let response = self
@@ -318,10 +332,30 @@ struct State {
     request_size: Arc<AtomicI64>,
     response_size: i64,
     appender: Arc<Appender<RequestLogV2>>,
+    mode: Arc<Refreshable<RequestLoggingMode, Error>>,
+    sampled: bool,
+}
+
+fn should_log(mode: RequestLoggingMode, status: i32, sampled: bool) -> bool {
+    let abnormal = status >= 400;
+    match mode {
+        RequestLoggingMode::All => true,
+        RequestLoggingMode::AbnormalOrSampled => abnormal || sampled,
+        RequestLoggingMode::Abnormal => abnormal,
+        RequestLoggingMode::None => false,
+        // RequestLoggingMode is non-exhaustive
+        _ => true,
+    }
 }
 
 impl Drop for State {
     fn drop(&mut self) {
+        // The mode is checked when the request completes so that it controls what's logged in a window of time rather
+        // than which requests started in that window.
+        if !should_log(*self.mode.get(), self.status, self.sampled) {
+            return;
+        }
+
         let duration = SafeLong::try_from(self.start_time.elapsed().as_micros())
             .ok()
             .unwrap_or_else(SafeLong::max_value);
@@ -352,5 +386,40 @@ impl Drop for State {
             .build();
 
         let _ = self.appender.try_send(request_log);
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+
+    #[test]
+    fn should_log_modes() {
+        // (mode, status, sampled, expected)
+        let cases = [
+            (RequestLoggingMode::All, 200, false, true),
+            (RequestLoggingMode::All, 200, true, true),
+            (RequestLoggingMode::All, 500, false, true),
+            (RequestLoggingMode::AbnormalOrSampled, 200, false, false),
+            (RequestLoggingMode::AbnormalOrSampled, 399, false, false),
+            (RequestLoggingMode::AbnormalOrSampled, 200, true, true),
+            (RequestLoggingMode::AbnormalOrSampled, 400, false, true),
+            (RequestLoggingMode::AbnormalOrSampled, 500, true, true),
+            (RequestLoggingMode::Abnormal, 200, false, false),
+            (RequestLoggingMode::Abnormal, 200, true, false),
+            (RequestLoggingMode::Abnormal, 399, false, false),
+            (RequestLoggingMode::Abnormal, 400, false, true),
+            (RequestLoggingMode::Abnormal, 503, true, true),
+            (RequestLoggingMode::None, 200, true, false),
+            (RequestLoggingMode::None, 500, true, false),
+        ];
+
+        for (mode, status, sampled, expected) in cases {
+            assert_eq!(
+                should_log(mode, status, sampled),
+                expected,
+                "mode: {mode:?}, status: {status}, sampled: {sampled}",
+            );
+        }
     }
 }

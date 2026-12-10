@@ -230,6 +230,8 @@ pub struct LoggingConfig {
     loggers: HashMap<String, LevelFilter>,
     #[builder(default = 0.0005)]
     trace_rate: f32,
+    #[builder(default)]
+    request: RequestLoggingConfig,
 }
 
 impl Validate for LoggingConfig {
@@ -261,6 +263,9 @@ impl<'de> Deserialize<'de> for LoggingConfig {
         }
         if let Some(trace_rate) = raw.trace_rate {
             builder = builder.trace_rate(trace_rate);
+        }
+        if let Some(request) = raw.request {
+            builder = builder.request(request);
         }
 
         builder.build().map_err(Error::custom)
@@ -298,5 +303,134 @@ impl LoggingConfig {
     #[inline]
     pub fn trace_rate(&self) -> f32 {
         self.trace_rate
+    }
+
+    /// Returns the server's request log configuration.
+    #[inline]
+    pub fn request(&self) -> &RequestLoggingConfig {
+        &self.request
+    }
+}
+
+/// Request log configuration.
+#[derive(Clone, PartialEq, Debug)]
+#[staged_builder]
+pub struct RequestLoggingConfig {
+    #[builder(default)]
+    mode: RequestLoggingMode,
+}
+
+impl Default for RequestLoggingConfig {
+    #[inline]
+    fn default() -> Self {
+        RequestLoggingConfig::builder().build()
+    }
+}
+
+impl<'de> Deserialize<'de> for RequestLoggingConfig {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let raw = de::RequestLoggingConfig::deserialize(deserializer)?;
+        let mut builder = RequestLoggingConfig::builder();
+        if let Some(mode) = raw.mode {
+            builder = builder.mode(mode);
+        }
+        Ok(builder.build())
+    }
+}
+
+impl RequestLoggingConfig {
+    /// Returns the mode used to select which requests are recorded in the request log.
+    ///
+    /// The mode is checked when each request completes, so changes also apply to requests that are already in
+    /// progress.
+    ///
+    /// Defaults to [`RequestLoggingMode::All`].
+    #[inline]
+    pub fn mode(&self) -> RequestLoggingMode {
+        self.mode
+    }
+}
+
+/// Selects which requests are recorded in the request log.
+///
+/// A request is "abnormal" if its response has a status code of 400 or above, and "sampled" if its trace is sampled or
+/// in debug mode.
+///
+/// The mode is deserialized case-insensitively from `ALL`, `ABNORMAL_OR_SAMPLED`, `ABNORMAL`, or `NONE`.
+#[derive(Copy, Clone, PartialEq, Eq, Hash, Debug, Default)]
+#[non_exhaustive]
+pub enum RequestLoggingMode {
+    /// All requests are logged.
+    #[default]
+    All,
+    /// Only abnormal or sampled requests are logged.
+    AbnormalOrSampled,
+    /// Only abnormal requests are logged.
+    Abnormal,
+    /// No requests are logged.
+    None,
+}
+
+impl<'de> Deserialize<'de> for RequestLoggingMode {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let s = String::deserialize(deserializer)?;
+        match &*s.to_ascii_uppercase() {
+            "ALL" => Ok(RequestLoggingMode::All),
+            "ABNORMAL_OR_SAMPLED" => Ok(RequestLoggingMode::AbnormalOrSampled),
+            "ABNORMAL" => Ok(RequestLoggingMode::Abnormal),
+            "NONE" => Ok(RequestLoggingMode::None),
+            _ => Err(D::Error::unknown_variant(
+                &s,
+                &["ALL", "ABNORMAL_OR_SAMPLED", "ABNORMAL", "NONE"],
+            )),
+        }
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+
+    #[test]
+    fn request_logging_mode_default() {
+        let config = serde_yaml::from_str::<LoggingConfig>("{}").unwrap();
+        assert_eq!(config.request().mode(), RequestLoggingMode::All);
+
+        let config = serde_yaml::from_str::<LoggingConfig>("request: {}").unwrap();
+        assert_eq!(config.request().mode(), RequestLoggingMode::All);
+    }
+
+    #[test]
+    fn request_logging_mode_values() {
+        let cases = [
+            ("ALL", RequestLoggingMode::All),
+            ("ABNORMAL_OR_SAMPLED", RequestLoggingMode::AbnormalOrSampled),
+            ("ABNORMAL", RequestLoggingMode::Abnormal),
+            ("NONE", RequestLoggingMode::None),
+            ("all", RequestLoggingMode::All),
+            ("AbNoRmAl_Or_SaMpLeD", RequestLoggingMode::AbnormalOrSampled),
+        ];
+
+        for (value, expected) in cases {
+            let config =
+                serde_yaml::from_str::<LoggingConfig>(&format!("request: {{mode: {value}}}"))
+                    .unwrap();
+            assert_eq!(config.request().mode(), expected, "{value}");
+        }
+    }
+
+    #[test]
+    fn request_logging_mode_invalid() {
+        let error = serde_yaml::from_str::<LoggingConfig>("request: {mode: SOMETIMES}")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("SOMETIMES"), "{error}");
+        assert!(error.contains("ABNORMAL_OR_SAMPLED"), "{error}");
     }
 }

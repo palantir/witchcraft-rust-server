@@ -52,9 +52,11 @@ use crate::service::{Service, ServiceBuilder};
 use crate::Witchcraft;
 use conjure_error::Error;
 use hyper::body::Incoming;
+use refreshable::Refreshable;
 use std::sync::Arc;
 use tokio::task;
 use witchcraft_log::debug;
+use witchcraft_server_config::runtime::RequestLoggingMode;
 
 pub type RawBody = RequestLogRequestBody<SpannedBody<Incoming>>;
 
@@ -77,6 +79,7 @@ pub(crate) async fn start(
     witchcraft: &mut Witchcraft,
     endpoints: Vec<Box<dyn WitchcraftEndpoint + Sync + Send>>,
     loggers: &Loggers,
+    request_logging_mode: &Arc<Refreshable<RequestLoggingMode, Error>>,
     listener: Listener,
     port: u16,
 ) -> Result<(), Error> {
@@ -89,7 +92,10 @@ pub(crate) async fn start(
         .layer(UnverifiedJwtLayer)
         .layer(MdcLayer)
         .layer(WitchcraftMdcLayer)
-        .layer(RequestLogLayer::new(loggers.request_logger.clone()))
+        .layer(RequestLogLayer::new(
+            loggers.request_logger.clone(),
+            request_logging_mode.clone(),
+        ))
         .layer(AuditLogLayer::new(loggers.audit_logger.clone()))
         .layer(CancellationLayer)
         .layer(GzipLayer::new(&witchcraft.install_config))

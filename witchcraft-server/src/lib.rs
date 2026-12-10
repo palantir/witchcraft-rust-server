@@ -226,6 +226,15 @@
 //! The request log records an entry for each HTTP request processed by the server. Parameters marked marked as safe by
 //! an endpoint's Conjure definition will be included as parameters in the log record.
 //!
+//! The `logging.request.mode` field in the server's runtime configuration controls which requests are recorded:
+//!
+//! * `ALL` - every request is logged. This is the default.
+//! * `ABNORMAL_OR_SAMPLED` - requests with a response status of 400 or above, or whose trace is sampled, are logged.
+//! * `ABNORMAL` - requests with a response status of 400 or above are logged.
+//! * `NONE` - no requests are logged.
+//!
+//! The mode is checked as each request completes, so changes also apply to requests already in progress.
+//!
 //! ## Trace
 //!
 //! The trace log records [Zipkin]-style trace spans. The server automatically creates spans for each incoming HTTP
@@ -951,6 +960,9 @@ where
 
     witchcraft.conjure_runtime = init_options.conjure_runtime;
 
+    let request_logging_mode =
+        Arc::new(runtime_config.map(|c| c.as_ref().logging().request().mode()));
+
     init(install_config, runtime_config, &mut witchcraft)?;
 
     witchcraft
@@ -965,6 +977,7 @@ where
                 &mut witchcraft,
                 management_endpoints,
                 &loggers,
+                &request_logging_mode,
                 Listener::Management,
                 management_port,
             ))?;
@@ -977,6 +990,7 @@ where
         &mut witchcraft,
         main_endpoints,
         &loggers,
+        &request_logging_mode,
         Listener::Service,
         port,
     ))?;
