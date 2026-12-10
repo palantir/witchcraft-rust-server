@@ -50,4 +50,11 @@ pub struct LoggingConfig {
     pub level: Option<LevelFilter>,
     pub loggers: Option<HashMap<String, LevelFilter>>,
     pub trace_rate: Option<f32>,
+    pub request: Option<super::RequestLoggingConfig>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct RequestLoggingConfig {
+    pub mode: Option<super::RequestLoggingMode>,
 }

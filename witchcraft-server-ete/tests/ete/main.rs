@@ -665,3 +665,69 @@ async fn post_quantum(kx_group: &'static dyn SupportedKxGroup) {
         })
         .await;
 }
+
+/// Sends an unsampled successful request, a sampled successful request, and an unsampled failing request to a server
+/// configured with the specified request logging mode, and asserts the `(sampled, status)` pairs of the request logs.
+async fn request_logs_for_mode(mode: &'static str, expected: &'static [(bool, u16)]) {
+    Server::builder()
+        .request_logging_mode(mode)
+        .with(|server| async move {
+            let mut client = server.client().await.unwrap();
+            for (sampled, valid, status) in [
+                (false, true, StatusCode::NO_CONTENT),
+                (true, true, StatusCode::NO_CONTENT),
+                (false, false, StatusCode::BAD_REQUEST),
+            ] {
+                // omitting the required query parameters causes a 400
+                let query = if valid {
+                    "?safeQueryId=expected%20safe%20query&unsafeQueryId=expected%20unsafe%20query"
+                } else {
+                    ""
+                };
+                let request = Request::builder()
+                    .uri(format!(
+                        "/witchcraft-ete/api/test/safeParams/expected%20safe%20path/expected%20unsafe%20path{query}"
+                    ))
+                    .header("Safe-Header", "expected safe header")
+                    .header("Unsafe-Header", "expected unsafe header")
+                    .header("X-B3-Sampled", if sampled { "1" } else { "0" })
+                    .body(Empty::<Bytes>::new())
+                    .unwrap();
+                let response = client.send_request(request).await.unwrap();
+                assert_eq!(response.status(), status);
+                response.into_body().collect().await.unwrap();
+            }
+            drop(client);
+
+            let logs = server.shutdown().await;
+            let actual = logs
+                .api_requests()
+                .map(|l| {
+                    let sampled = l.params().get("_sampled") == Some(&Any::new(true).unwrap());
+                    (sampled, l.status() as u16)
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(actual, expected, "mode: {mode}");
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn request_logging_mode_all() {
+    request_logs_for_mode("ALL", &[(false, 204), (true, 204), (false, 400)]).await;
+}
+
+#[tokio::test]
+async fn request_logging_mode_abnormal_or_sampled() {
+    request_logs_for_mode("abnormal_or_sampled", &[(true, 204), (false, 400)]).await;
+}
+
+#[tokio::test]
+async fn request_logging_mode_abnormal() {
+    request_logs_for_mode("ABNORMAL", &[(false, 400)]).await;
+}
+
+#[tokio::test]
+async fn request_logging_mode_none() {
+    request_logs_for_mode("NONE", &[]).await;
+}

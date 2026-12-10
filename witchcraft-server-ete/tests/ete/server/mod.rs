@@ -75,7 +75,11 @@ fn setup_config(dir: &Path, builder: &Builder, port: u16) {
             ),
     )
     .unwrap();
-    fs::write(conf.join("runtime.yml"), include_str!("runtime.yml")).unwrap();
+    fs::write(
+        conf.join("runtime.yml"),
+        include_str!("runtime.yml").replace("<REQUEST_LOGGING_MODE>", builder.request_logging_mode),
+    )
+    .unwrap();
 
     let security = dir.join("var/security");
     fs::create_dir_all(&security).unwrap();
@@ -153,6 +157,7 @@ impl Server {
             http2: false,
             recommend_node_selection: false,
             post_quantum: None,
+            request_logging_mode: "ALL",
         }
     }
 
@@ -385,6 +390,7 @@ pub struct Builder {
     http2: bool,
     recommend_node_selection: bool,
     post_quantum: Option<&'static dyn SupportedKxGroup>,
+    request_logging_mode: &'static str,
 }
 
 impl Builder {
@@ -409,6 +415,11 @@ impl Builder {
     /// presents an ML-DSA certificate and only offers `kx_group` for key exchange.
     pub fn post_quantum(mut self, kx_group: &'static dyn SupportedKxGroup) -> Self {
         self.post_quantum = Some(kx_group);
+        self
+    }
+
+    pub fn request_logging_mode(mut self, mode: &'static str) -> Self {
+        self.request_logging_mode = mode;
         self
     }
 
@@ -447,12 +458,15 @@ impl ServerLogs {
         }
     }
 
-    pub fn only_request(&self) -> &RequestLogV2 {
-        // filter out readiness calls
-        let mut real_logs = self
-            .request
+    /// Returns request logs for API calls, filtering out readiness checks.
+    pub fn api_requests(&self) -> impl Iterator<Item = &RequestLogV2> {
+        self.request
             .iter()
-            .filter(|l| l.path().starts_with("/witchcraft-ete/api/"));
+            .filter(|l| l.path().starts_with("/witchcraft-ete/api/"))
+    }
+
+    pub fn only_request(&self) -> &RequestLogV2 {
+        let mut real_logs = self.api_requests();
         let log = real_logs.next().expect("should have a request log");
         if real_logs.next().is_some() {
             panic!("expected only one request log");
